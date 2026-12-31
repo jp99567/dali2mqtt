@@ -20,6 +20,7 @@ from dali2mqtt.consts import (
     CONF_CONFIG,
     CONF_DALI_DRIVER,
     CONF_DALI_LAMPS,
+    CONF_DALI_SOCKET,
     CONF_DEVICES_NAMES_FILE,
     CONF_HA_DISCOVERY_PREFIX,
     CONF_LOG_COLOR,
@@ -31,6 +32,7 @@ from dali2mqtt.consts import (
     CONF_MQTT_USERNAME,
     DALI_DRIVERS,
     DALI_SERVER,
+    DALIBB,
     DEFAULT_CONFIG_FILE,
     DEFAULT_HA_DISCOVERY_PREFIX,
     HA_DISCOVERY_PREFIX,
@@ -69,7 +71,7 @@ logger = logging.getLogger(__name__)
 def dali_scan(dali_driver):
     """Scan a maximum number of dali devices."""
     lamps = []
-    for lamp in range(0, 63):
+    for lamp in range(64):
         try:
             logging.debug("Search for Lamp %s", lamp)
             present = dali_driver.send(
@@ -79,6 +81,8 @@ def dali_scan(dali_driver):
                 lamps.append(lamp)
                 logger.debug("Found lamp at address %d", lamp)
         except DALIError as err:
+            if getattr(dali_driver, "connected", None) is False:
+                raise
             logger.warning("%s not present: %s", lamp, err)
     return lamps
 
@@ -119,6 +123,8 @@ def scan_groups(dali_driver, lamps):
             logger.debug("Lamp %d is in groups %s", lamp, lamp_groups)
 
         except Exception as e:
+            if getattr(dali_driver, "connected", None) is False:
+                raise
             logger.warning("Can't get groups for lamp %s: %s", lamp, e)
     logger.info("Finished scanning for groups")
     return groups
@@ -148,6 +154,8 @@ def initialize_lamps(data_object, client):
                 address,
             )
 
+            # Use exactly the same slug as the Home Assistant discovery payload.
+            name = lamp_object.device_name
             data_object["all_lamps"][name] = lamp_object
 
             mqtt_data = [
@@ -159,7 +167,7 @@ def initialize_lamps(data_object, client):
                 (
                     MQTT_BRIGHTNESS_STATE_TOPIC.format(mqtt_base_topic, name),
                     lamp_object.level,
-                    False,
+                    True,
                 ),
                 (
                     MQTT_BRIGHTNESS_MAX_LEVEL_TOPIC.format(mqtt_base_topic, name),
@@ -181,15 +189,17 @@ def initialize_lamps(data_object, client):
                 (
                     MQTT_STATE_TOPIC.format(mqtt_base_topic, name),
                     MQTT_PAYLOAD_ON if lamp_object.level > 0 else MQTT_PAYLOAD_OFF,
-                    False,
+                    True,
                 ),
             ]
             for topic, payload, retain in mqtt_data:
-                client.publish(topic, payload, retain)
+                client.publish(topic, payload, retain=retain)
 
             logger.info(lamp_object)
 
         except DALIError as err:
+            if getattr(driver, "connected", None) is False:
+                raise
             logger.error("While initializing <%s> @ %s: %s", name, address, err)
 
     for lamp in lamps:
@@ -216,7 +226,8 @@ def initialize_lamps(data_object, client):
 def on_detect_changes_in_config(mqtt_client):
     """Callback when changes are detected in the configuration file."""
     logger.info("Reconnecting to server")
-    mqtt_client.disconnect()
+    if mqtt_client is not None:
+        mqtt_client.disconnect()
 
 
 def on_message_ha_online(mqtt_client, data_object, msg):
@@ -226,8 +237,18 @@ def on_message_ha_online(mqtt_client, data_object, msg):
         initialize_lamps(data_object, mqtt_client)
 
 
+def ignore_retained_command(data_object, msg):
+    """For dalibb, never actuate from a retained command on resubscription."""
+    if data_object.get("reject_retained_commands") and getattr(msg, "retain", False):
+        logger.warning("Ignoring retained control command on %s", msg.topic)
+        return True
+    return False
+
+
 def on_message_cmd(mqtt_client, data_object, msg):
     """Callback on MQTT command message."""
+    if ignore_retained_command(data_object, msg):
+        return
     logger.debug("Command on %s: %s", msg.topic, msg.payload)
     light = re.search(
         MQTT_COMMAND_TOPIC.format(data_object["base_topic"], "(.+?)"), msg.topic
@@ -240,6 +261,11 @@ def on_message_cmd(mqtt_client, data_object, msg):
             mqtt_client.publish(
                 MQTT_STATE_TOPIC.format(data_object["base_topic"], light),
                 MQTT_PAYLOAD_OFF,
+                retain=True,
+            )
+            mqtt_client.publish(
+                MQTT_BRIGHTNESS_STATE_TOPIC.format(data_object["base_topic"], light),
+                lamp_object.level,
                 retain=True,
             )
         except DALIError as err:
@@ -256,20 +282,13 @@ def on_message_reinitialize_lamps_cmd(mqtt_client, data_object, msg):
 
 def get_lamp_object(data_object, light):
     """Retrieve lamp object from data object."""
-    if "group_" in light:
-        """Check if the comand is for a dali group"""
-        group = int(re.search(r"group_(\d+)", light).group(1))
-        lamp_object = data_object["all_lamps"][group]
-    else:
-        """The command is for a single lamp"""
-        if light not in data_object["all_lamps"]:
-            raise KeyError
-        lamp_object = data_object["all_lamps"][light]
-    return lamp_object
+    return data_object["all_lamps"][light]
 
 
 def on_message_brightness_cmd(mqtt_client, data_object, msg):
     """Callback on MQTT brightness command message."""
+    if ignore_retained_command(data_object, msg):
+        return
     logger.debug("Brightness Command on %s: %s", msg.topic, msg.payload)
     light = re.search(
         MQTT_BRIGHTNESS_COMMAND_TOPIC.format(data_object["base_topic"], "(.+?)"),
@@ -288,7 +307,7 @@ def on_message_brightness_cmd(mqtt_client, data_object, msg):
             mqtt_client.publish(
                 MQTT_STATE_TOPIC.format(data_object["base_topic"], light),
                 MQTT_PAYLOAD_ON if lamp_object.level != 0 else MQTT_PAYLOAD_OFF,
-                retain=False,
+                retain=True,
             )
             mqtt_client.publish(
                 MQTT_BRIGHTNESS_STATE_TOPIC.format(data_object["base_topic"], light),
@@ -305,6 +324,8 @@ def on_message_brightness_cmd(mqtt_client, data_object, msg):
             )
     except KeyError:
         logger.error("Lamp %s doesn't exists", light)
+    except DALIError as err:
+        logger.error("Failed to set brightness for <%s>: %s", light, err)
 
 
 def on_message_brightness_get_cmd(mqtt_client, data_object, msg):
@@ -324,13 +345,13 @@ def on_message_brightness_get_cmd(mqtt_client, data_object, msg):
             mqtt_client.publish(
                 MQTT_BRIGHTNESS_STATE_TOPIC.format(data_object["base_topic"], light),
                 lamp_object.level,
-                retain=False,
+                retain=True,
             )
 
             mqtt_client.publish(
                 MQTT_STATE_TOPIC.format(data_object["base_topic"], light),
                 MQTT_PAYLOAD_ON if lamp_object.level != 0 else MQTT_PAYLOAD_OFF,
-                retain=False,
+                retain=True,
             )
 
         except ValueError as err:
@@ -343,6 +364,8 @@ def on_message_brightness_get_cmd(mqtt_client, data_object, msg):
             )
     except KeyError:
         logger.error("Lamp %s doesn't exists", light)
+    except DALIError as err:
+        logger.error("Failed to query brightness for <%s>: %s", light, err)
 
 
 def on_message(mqtt_client, data_object, msg):  # pylint: disable=W0613
@@ -358,6 +381,9 @@ def on_connect(
     ha_prefix=DEFAULT_HA_DISCOVERY_PREFIX,
 ):  # pylint: disable=W0613,R0913
     """Callback on connection to MQTT server."""
+    if result != 0:
+        logger.error("MQTT connection refused: %s", result)
+        return
     mqtt_base_topic = data_object["base_topic"]
     client.subscribe(
         [
@@ -368,10 +394,13 @@ def on_connect(
             (HA_STATUS_TOPIC.format(ha_prefix), 0),
         ]
     )
+    initialize_lamps(data_object, client)
+    if getattr(data_object["driver"], "connected", None) is False:
+        raise ConnectionError("DALI driver disconnected during discovery")
     client.publish(
         MQTT_DALI2MQTT_STATUS.format(mqtt_base_topic), MQTT_AVAILABLE, retain=True
     )
-    initialize_lamps(data_object, client)
+    data_object["initialized"] = True
 
 
 def create_mqtt_client(
@@ -384,6 +413,8 @@ def create_mqtt_client(
     devices_names_config,
     ha_prefix,
     log_level,
+    *,
+    reject_retained_commands=False,
 ):
     """Create MQTT client object, setup callbacks and connection to server."""
     logger.debug("Connecting to %s:%s", mqtt_server, mqtt_port)
@@ -396,6 +427,8 @@ def create_mqtt_client(
             "devices_names_config": devices_names_config,
             "log_level": log_level,
             "all_lamps": {},
+            "initialized": False,
+            "reject_retained_commands": reject_retained_commands,
         },
     )
     mqttc.will_set(
@@ -432,26 +465,8 @@ def create_mqtt_client(
     return mqttc
 
 
-def main(args):
-    """Main loop."""
-    mqttc = None
-    config = Config(args, lambda: on_detect_changes_in_config(mqttc))
-
-    if config.log_color:
-        logging.addLevelName(
-            logging.WARNING,
-            "{}{}".format(YELLOW_COLOR, logging.getLevelName(logging.WARNING)),
-        )
-        logging.addLevelName(
-            logging.ERROR, "{}{}".format(RED_COLOR, logging.getLevelName(logging.ERROR))
-        )
-
-    logger.setLevel(ALL_SUPPORTED_LOG_LEVELS[config.log_level])
-    devices_names_config = DevicesNamesConfig(
-        config.log_level, config.devices_names_file
-    )
-
-    dali_driver = None
+def create_dali_driver(config):
+    """Construct the selected driver; optional hardware imports stay lazy."""
     logger.debug("Using <%s> driver", config.dali_driver)
 
     if config.dali_driver == HASSEB:
@@ -474,30 +489,124 @@ def main(args):
         from dali.driver.daliserver import DaliServer
 
         dali_driver = DaliServer("localhost", 55825)
+    elif config.dali_driver == DALIBB:
+        try:
+            from dalibb import DaliBBDriver
+        except ModuleNotFoundError as err:
+            if err.name != "dalibb":
+                raise
+            raise SystemExit(
+                "The dalibb driver is not installed; pip install -r requirements-dalibb.txt"
+            ) from err
+
+        dali_driver = DaliBBDriver(config.dali_socket)
+        try:
+            dali_driver.connect()
+        except Exception:
+            dali_driver.close()
+            raise
+    else:
+        dali_driver = None  # Existing dummy driver used in tests.
+    return dali_driver
+
+
+def loop_dalibb_mqtt(client, driver):
+    """Watch IPC health even when there are no MQTT commands."""
+    while driver.connected:
+        result = client.loop(timeout=1.0)
+        if result != mqtt.MQTT_ERR_SUCCESS:
+            raise ConnectionError(f"MQTT loop: {mqtt.error_string(result)}")
+    raise ConnectionError("DALI socket disconnected")
+
+
+def close_dalibb_mqtt(client, driver):
+    """Best-effort offline publication and guaranteed socket cleanup."""
+    try:
+        if client is not None:
+            try:
+                if client.is_connected():
+                    base_topic = client.user_data_get()["base_topic"]
+                    client.publish(
+                        MQTT_DALI2MQTT_STATUS.format(base_topic),
+                        MQTT_NOT_AVAILABLE,
+                        retain=True,
+                    )
+            finally:
+                client.disconnect()
+    except Exception as err:
+        logger.warning("MQTT shutdown failed: %s", err)
+    finally:
+        if driver is not None:
+            driver.close()
+
+
+def main(args):
+    """Main loop."""
+    mqttc = None
+    config = Config(args, lambda: on_detect_changes_in_config(mqttc))
+
+    if config.log_color:
+        logging.addLevelName(
+            logging.WARNING,
+            "{}{}".format(YELLOW_COLOR, logging.getLevelName(logging.WARNING)),
+        )
+        logging.addLevelName(
+            logging.ERROR, "{}{}".format(RED_COLOR, logging.getLevelName(logging.ERROR))
+        )
+
+    logger.setLevel(ALL_SUPPORTED_LOG_LEVELS[config.log_level])
+    devices_names_config = DevicesNamesConfig(
+        config.log_level, config.devices_names_file
+    )
+
+    # Keep the existing backend lifecycle. dalibb reconnects with a new
+    # session after an IPC or MQTT failure; it never replays failed commands.
+    use_dalibb = config.dali_driver == DALIBB
+    initial_dali_socket = config.dali_socket if use_dalibb else None
+    dali_driver = None if use_dalibb else create_dali_driver(config)
 
     retries = 0
     while retries < MAX_RETRIES:
         try:
+            if use_dalibb:
+                if config.dali_driver != DALIBB or config.dali_socket != initial_dali_socket:
+                    raise SystemExit("DALI backend/socket configuration changed; restart dali2mqtt")
+                dali_driver = create_dali_driver(config)
             mqttc = create_mqtt_client(
                 dali_driver,
                 *config.mqtt_conf,
                 devices_names_config,
                 config.ha_discovery_prefix,
                 config.log_level,
+                reject_retained_commands=use_dalibb,
             )
-            mqttc.loop_forever()
+            if use_dalibb:
+                loop_dalibb_mqtt(mqttc, dali_driver)
+            else:
+                mqttc.loop_forever()
             retries = (
                 0  # if we reach here, it means we where already connected successfully
             )
         except Exception as e:
             logger.error("%s: %s", type(e).__name__, e)
-            time.sleep(random.randint(MIN_BACKOFF_TIME, MAX_BACKOFF_TIME))
+            # A previously healthy session does not consume the entire retry
+            # budget over the course of many unrelated outages.
+            if use_dalibb and mqttc is not None and mqttc.user_data_get().get("initialized"):
+                retries = 0
             retries += 1
+        finally:
+            if use_dalibb:
+                close_dalibb_mqtt(mqttc, dali_driver)
+                mqttc = None
+                dali_driver = None
+        if retries:
+            time.sleep(random.randint(MIN_BACKOFF_TIME, MAX_BACKOFF_TIME))
 
     logger.error("Maximum retries of %d reached, exiting...", retries)
 
 
-if __name__ == "__main__":
+def build_parser():
+    """Build the command line parser."""
     parser = argparse.ArgumentParser(argument_default=argparse.SUPPRESS)
     parser.add_argument(
         f"--{CONF_CONFIG}", help="configuration file", default=DEFAULT_CONFIG_FILE
@@ -524,6 +633,10 @@ if __name__ == "__main__":
         choices=DALI_DRIVERS,
     )
     parser.add_argument(
+        f"--{CONF_DALI_SOCKET.replace('_', '-')}",
+        help="UNIX socket path for dalibb (default: /run/dali.sock)",
+    )
+    parser.add_argument(
         f"--{CONF_DALI_LAMPS.replace('_', '-')}",
         help="Number of lamps to scan",
         type=int,
@@ -543,6 +656,8 @@ if __name__ == "__main__":
         action="store_true",
     )
 
-    args = parser.parse_args()
+    return parser
 
-    main(args)
+
+if __name__ == "__main__":
+    main(build_parser().parse_args())
