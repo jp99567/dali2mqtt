@@ -3,6 +3,7 @@ import json
 import logging
 
 import dali.gear.general as gear
+from dali.exceptions import DALIError, ResponseError
 from dali2mqtt.consts import (
     ALL_SUPPORTED_LOG_LEVELS,
     LOG_FORMAT,
@@ -41,26 +42,34 @@ class Lamp:
 
         logger.setLevel(ALL_SUPPORTED_LOG_LEVELS[log_level])
 
-        _min_physical_level = driver.send(gear.QueryPhysicalMinimum(short_address))
-
         try:
-            self.min_physical_level = _min_physical_level.value
-        except Exception as err:
+            self.min_physical_level = self._read_level(gear.QueryPhysicalMinimum)
+        except DALIError as err:
             self.min_physical_level = None
             logger.warning(
-                "Set min_physical_level to None as %s failed: %s",
-                _min_physical_level,
+                "Could not query physical minimum for %s: %s",
+                short_address,
                 err,
             )
-        self.min_level = driver.send(gear.QueryMinLevel(short_address)).value
-        self.max_level = driver.send(gear.QueryMaxLevel(short_address)).value
-        self.level = driver.send(gear.QueryActualLevel(short_address)).value
+        self.min_level = self._read_level(gear.QueryMinLevel)
+        self.max_level = self._read_level(gear.QueryMaxLevel)
+        if not 1 <= self.min_level <= self.max_level <= 254:
+            raise ResponseError("invalid minimum/maximum DALI light levels")
+        # Discovery is read-only: do not invoke the DAPC-writing setter.
+        self.__level = self._read_level(gear.QueryActualLevel)
+
+    def _read_level(self, command):
+        """Reject python-dali's missing/framing-error/MASK string values."""
+        result = self.driver.send(command(self.short_address)).value
+        if type(result) is not int or not 0 <= result <= 254:
+            raise ResponseError(f"{command.__name__} returned {result!r}")
+        return result
 
     def gen_ha_config(self, mqtt_base_topic):
         """Generate a automatic configuration for Home Assistant."""
         json_config = {
             "name": self.friendly_name,
-            "def_ent_id": f"dali_light_{self.device_name}",
+            "def_ent_id": f"light.dali_light_{slugify(self.friendly_name, separator='_')}",
             "uniq_id": f"{type(self.driver).__name__}_{self.short_address}",
             "stat_t": MQTT_STATE_TOPIC.format(mqtt_base_topic, self.device_name),
             "cmd_t": MQTT_COMMAND_TOPIC.format(mqtt_base_topic, self.device_name),
@@ -88,7 +97,7 @@ class Lamp:
 
     def actual_level(self):
         """Retrieve actual level from ballast."""
-        self.__level = self.driver.send(gear.QueryActualLevel(self.short_address))
+        self.__level = self._read_level(gear.QueryActualLevel)
 
     @property
     def level(self):
@@ -100,8 +109,8 @@ class Lamp:
         """Commit level to ballast."""
         if not self.min_level <= value <= self.max_level and value != 0:
             raise ValueError
+        self.driver.send(gear.DAPC(self.short_address, value))
         self.__level = value
-        self.driver.send(gear.DAPC(self.short_address, self.level))
         logger.debug(
             "Set lamp <%s> brightness level to %s", self.friendly_name, self.level
         )
@@ -109,6 +118,7 @@ class Lamp:
     def off(self):
         """Turn off ballast."""
         self.driver.send(gear.Off(self.short_address))
+        self.__level = 0
 
     def __str__(self):
         """Serialize lamp information."""

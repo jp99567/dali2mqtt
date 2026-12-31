@@ -1,0 +1,10 @@
+# Linux dalibb-only deployment: no USB/HID dependencies required.
+# Pin the separate driver to the hardware-tested integration baseline.
+dalibb @ git+https://github.com/jp99567/dalibb.git@158fc5aba785bbfaafd9ba9092a156691650cbeb
+paho-mqtt==2.1.0
+python-dali==0.11
+python-slugify==8.0.4
+PyYAML==6.0.3
+text-unidecode==1.3
+voluptuous==0.16.0
+watchdog==6.0.0

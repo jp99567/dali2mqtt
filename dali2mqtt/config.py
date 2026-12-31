@@ -7,6 +7,7 @@ from dali2mqtt.consts import (
     ALL_SUPPORTED_LOG_LEVELS,
     CONF_CONFIG,
     CONF_DALI_DRIVER,
+    CONF_DALI_SOCKET,
     CONF_DEVICES_NAMES_FILE,
     CONF_HA_DISCOVERY_PREFIX,
     CONF_LOG_COLOR,
@@ -18,6 +19,7 @@ from dali2mqtt.consts import (
     CONF_MQTT_USERNAME,
     DALI_DRIVERS,
     DEFAULT_DALI_DRIVER,
+    DEFAULT_DALI_SOCKET,
     DEFAULT_DEVICES_NAMES_FILE,
     DEFAULT_HA_DISCOVERY_PREFIX,
     DEFAULT_LOG_COLOR,
@@ -39,6 +41,9 @@ CONF_SCHEMA = vol.Schema(
         vol.Optional(CONF_MQTT_BASE_TOPIC, default=DEFAULT_MQTT_BASE_TOPIC): str,
         vol.Required(CONF_DALI_DRIVER, default=DEFAULT_DALI_DRIVER): vol.In(
             DALI_DRIVERS
+        ),
+        vol.Optional(CONF_DALI_SOCKET, default=DEFAULT_DALI_SOCKET): vol.All(
+            str, vol.Length(min=1)
         ),
         vol.Optional(
             CONF_HA_DISCOVERY_PREFIX, default=DEFAULT_HA_DISCOVERY_PREFIX
@@ -78,6 +83,7 @@ class Config:
         for key in args_keys:
             if self._config.get(key) != args_keys[key]:
                 self._config[key] = args_keys[key]
+        self._config = CONF_SCHEMA(self._config)
 
         self.save_config_file()
 
@@ -149,6 +155,11 @@ class Config:
     def dali_driver(self):
         """DALI driver configured."""
         return self._config[CONF_DALI_DRIVER]
+
+    @property
+    def dali_socket(self):
+        """Filesystem path for the optional dalibb backend."""
+        return self._config[CONF_DALI_SOCKET]
 
     @property
     def ha_discovery_prefix(self):

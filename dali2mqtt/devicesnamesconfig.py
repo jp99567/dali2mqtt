@@ -2,6 +2,7 @@
 import logging
 
 import yaml
+from dali.address import Short
 from dali2mqtt.consts import ALL_SUPPORTED_LOG_LEVELS, LOG_FORMAT
 
 logging.basicConfig(format=LOG_FORMAT)
@@ -50,6 +51,9 @@ class DevicesNamesConfig:
         """Save configuration back to yaml file."""
         self._devices_names = {}
         for lamp_object in all_lamps.values():
+            # Group addresses and short addresses occupy separate spaces.
+            if not isinstance(lamp_object.short_address, Short):
+                continue
             self._devices_names[lamp_object.short_address.address] = {
                 "friendly_name": str(lamp_object.short_address.address)
             }
